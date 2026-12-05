@@ -29,13 +29,23 @@ jobs:
   build:
     runs-on: ubuntu-latest
     # v3.14：单次全量重算约 51 分钟；预留一次自动重试 + 余量
-    timeout-minutes: 150
+    # v3.18（2026-12-05）：东财限流、逐股全走新浪兜底时单次全量实测 136 分钟（12-04），
+    #   150 分钟只余 7 分钟，兜底窗口 run 47319428895 因此跑满超时被 cancelled。放宽到 180。
+    timeout-minutes: 180
     env:
       TZ: Asia/Shanghai
       A_STOCK_API_KEY: ${{ secrets.A_STOCK_API_KEY }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # v3.18（2026-12-05）：显式检出 main 的最新提交。
+          # 排队 run 的 GITHUB_SHA 冻结在「入队那一刻」：16:30 那轮若拖到 18:00 之后才提交，
+          # 兜底轮（18:00 入队）检出的仍是提交前的旧 docs → max(existing) != 辅助源日期 →
+          # 幂等判断永远不成立 → 必然白跑一次全量（12-04 白跑 136 分钟被超时掐死；
+          # 12-01 白跑两次都被 segfault 打死并把 CI 弄红）。改为检出运行时 refs/heads/main，
+          # 兜底轮即可看到刚提交的数据、秒级幂等跳过。正常窗口行为不变。
+          ref: main
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -60,16 +70,16 @@ jobs:
           if [ -n "$LIMIT" ] && [ "$LIMIT" != "0" ]; then ARGS="$ARGS --limit $LIMIT"; fi
           if [ "$FORCE" = "true" ]; then ARGS="$ARGS --force"; fi
           # v3.14：底层 C 扩展偶发崩溃（segfault 139）或 push2 临时限流时自动重试一次。
-          # v3.15a（2026-11-17）：复核发现偶发原生崩溃与 runner 镜像 / 取数并发相关；
-          # 首次仍用默认并发，重试时降到 4（breadth.py 已有 --workers 参数），
-          # 减少 akshare / curl_cffi / pandas / numpy C 层并发竞争。
+          # v3.18（2026-12-05）：重试不再降并发（取消原来的 --workers 4）。两条依据：
+          #   ① 降并发不能规避崩溃——12-01 attempt 2 已降到 4 仍 segfault。真因是 akshare
+          #      新浪接口每只股票新建 py_mini_racer.MiniRacer()，多线程并发初始化 V8 触发
+          #      [FATAL:partition_address_space.cc] Check failed: !IsConfigurablePoolInitialized()。
+          #   ② 降到 4 会把单次全量从约 51 分钟拖到 136 分钟（12-04 实测），
+          #      加上 60 秒等待已逼近 job 超时——「重试自救」反而变成「重试超时」。
           # 成功立刻结束本 step；两次都失败才让 job 变红，提交步骤会被跳过，
           # 已有 docs/ 产物不会被有偏样本覆盖。
           for attempt in 1 2; do
             ATTEMPT_ARGS="$ARGS"
-            if [ "$attempt" -eq 2 ]; then
-              ATTEMPT_ARGS="$ATTEMPT_ARGS --workers 4"
-            fi
             echo "::group::Compute attempt ${attempt}/2"
             echo "Compute args: $ATTEMPT_ARGS"
             if python breadth.py $ATTEMPT_ARGS; then
@@ -82,7 +92,7 @@ jobs:
               echo "::error::连续 2 次重算失败，本次不覆盖已有结果"
               exit 1
             fi
-            echo "第 1 次失败，等待 60 秒后重试（不动已有产物；并发降至 4）"
+            echo "第 1 次失败，等待 60 秒后重试（不动已有产物；并发不变）"
             sleep 60
           done
 
