@@ -412,10 +412,45 @@ def fetch_one(code: str, start: str, end: str, use_fallback: bool = False):
     return code, f, label
 
 
+def _warmup_fallback_engine(start: str, end: str) -> bool:
+    """v3.19：进线程池之前，在主线程里串行预热一次新浪日线接口。
+
+    根因（README 第十三章 v3.18 / v3.19）：akshare 的 stock_zh_a_hist_sina()
+    每次调用都会 new 一个 py_mini_racer.MiniRacer()，而 V8 的 configurable pool
+    是**进程级单例**。并发 10 个线程同时首次初始化时会命中
+        [FATAL:partition_address_space.cc] Check failed: !IsConfigurablePoolInitialized()
+    直接被 abort（日志里表现为 Segmentation fault / exit 139），
+    连第一条「历史日线 500/N」进度都来不及打，护栏文案也无从输出。
+    历史上 2026-11-24 / 11-25 / 12-01 / 12-07 / 12-11 共 5 次即此因。
+
+    这里只做「把首次初始化串行化」这一件事：先单线程调一次同一接口，
+    让 V8 池在本线程完成初始化；此后线程池里的并发构造才走「已初始化」路径。
+    失败（网络抖动 / 接口改名）一律不阻断主流程，仅影响崩溃概率，不影响口径。
+    """
+    try:
+        import py_mini_racer  # noqa: F401  仅确认依赖在位
+    except Exception:
+        return False
+    sym = _prefixed("000001")        # 平安银行，历史最长且必在代码池内
+    for attempt in range(2):
+        try:
+            ak.stock_zh_a_hist_sina(symbol=sym, period="daily",
+                                    start_date=start, end_date=end, adjust="hfq")
+            return True
+        except Exception:
+            time.sleep(0.5 * (attempt + 1))
+    return False
+
+
 def fetch_all(codes: list[str], start: str, end: str,
               use_fallback: bool = False) -> tuple[dict, dict]:
     out: dict = {}
     stats: dict = {"em": 0, "sina": 0, "tx": 0, "none": 0}
+    if use_fallback:
+        # 只有启用逐股备用源时才可能调用新浪 → 只在这条路径上预热，主源路径零开销
+        ok = _warmup_fallback_engine(start, end)
+        print("[warmup] MiniRacer/V8 主线程预热："
+              + ("OK" if ok else "FAIL（不阻断，仅降低并发初始化崩溃概率）"), flush=True)
     with cf.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
         futs = [ex.submit(fetch_one, c, start, end, use_fallback) for c in codes]
         for i, fu in enumerate(cf.as_completed(futs), 1):
@@ -1159,7 +1194,7 @@ def build_verdict(b: float, idx: dict) -> tuple:
             "宽度与指数均处于 5 年中间区间（20%–80%），无极端信号。",
             "市场处于正常运行的趋势 / 震荡中。策略：顺势而为、买回调不追涨；"
             "真正的「便宜入手」机会要等指数百分位（近 5 年 percentile rank）跌回低位"
-            "（<20%，最好 <10%）且 Spread 收敛后再分批考虑："
+            f"（<{IDX_RANK_LOW}%，越低越好）且 Spread 收敛后再分批考虑："
             f"|Spread| < {SPREAD_STRONG} 为强收敛（可买），"
             f"{SPREAD_STRONG}–{SPREAD_BIG} 为弱收敛（谨慎、小仓位），"
             f"≥ {SPREAD_BIG} 为大劈叉（禁买）。")
@@ -1299,7 +1334,7 @@ def write_html(res: dict, aux: dict | None, pool: dict, path: str) -> None:
         '它们各自基于不同序列，彼此不可直接相减。</p>'
         f'<p><b>口径写死（不要混用）：</b>本页所有「指数百分位 / rank」= <b>近 5 年 percentile rank</b>'
         f'（头部与指数卡片里那个数，历史上多少比例的读数低于当前值），<b>不是</b>子图曲线用的 rolling min-max 归一化分位。'
-        f'判断「要不要买」只看 <b>percentile rank</b>：偏低 = rank &lt; {IDX_RANK_LOW}%（最好 &lt;10%），'
+        f'判断「要不要买」只看 <b>percentile rank</b>：偏低 = rank &lt; {IDX_RANK_LOW}%（越低越好），'
         f'可用上限 = rank &lt; {IDX_RANK_OK}%。子图里的归一化分位只用来画 Spread、看形状，不能当买点判据。</p>'
         f'<p><b>真正的「宽度 vs 指数」背离</b>看三张背离子图里的 <b>Spread</b> = MA200 占比分位 − 该指数分位：背景 '
         f'<b style="color:#E8453C">红（宽度领先）</b> / <b style="color:#1FB37A">绿（指数领先）</b>。'

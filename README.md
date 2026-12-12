@@ -534,7 +534,7 @@ python -c "import ast;ast.parse(open('breadth.py',encoding='utf-8').read())"   #
 - Worker 属于另一个仓库 `wj624/a-stock-api`，它没有逐股历史与复权，**严禁把它接成主数据源**。
 - 只要 `/api/market-breadth` 的 `date` 字段不变，本项目一行都不用改。
 
-### 12.3 十五个必踩坑（按踩坑频率排序）
+### 12.3 十六个必踩坑（按踩坑频率排序）
 
 1. **空数组 ≠ 没数据，半数组更危险**：Worker 曾把上游失败吞成 `200 + {"data":[]}` 并缓存；本项目对应防线是「取数成功 <200 → 成功率 <80% → 有效样本 <1000」三道护栏 + 拒绝覆盖。**只取到 25~30% 股票时 CI 反而会绿并写入整条失真的 5 年曲线**（2026-11-13 真实案例，见第九章第 21 条）；日志里先看 `[2/6] 取数成功 N/M 只（x%）`。任何新接口都要照这个模式写。
 2. **分母**：停牌日不计入、每档均线独立分母、上市不足 `MIN_BARS`(51) 根日线者整只剔除、未满 200 根者不进 MA200 分母。改错不会报错，只会让曲线悄悄偏低。
@@ -557,6 +557,8 @@ python -c "import ast;ast.parse(open('breadth.py',encoding='utf-8').read())"   #
 
 15. **同一个「百分位」在同一页上有两套口径，混用直接让结论反号（v3.15 新增坑）**：卡片上的是 **percentile rank**（近 5 年，当前值打败了多少比例的历史读数），子图曲线与 Spread 用的是 **rolling min-max 归一化分位**（0–100，只反映相对位置、与收益率无关）。两者在 2026-11-17 同一天给出相反结论：用 5 年口径 Spread 为「大劈叉」的上证 −53.45，用 250 日归一化分位只有 +1.80「收敛」。所以：**凡文案里出现「指数百分位 / rank <20%、<30%、<40%」一律只指 percentile rank**，且 `SPREAD_STRONG` / `SPREAD_BIG` 这两个常量不许合并、不许在页面或 `write_llms()` 里各写一份字面量（统一走 `spread_grade()`）。改阈值按 12.4-I，铁律见第九章第 26 条。
 
+
+16. **「定时任务没跑」现在有第三种原因：GitHub 自己的调度队列积压（v3.19 新增坑）**：2026-12-08 起 `breadth.yml` 的两个 cron 开始稳定迟到——+12h11（12-08）、+15h05（12-09）、**+17h16（12-10 的 16:30 cron 到 12-11 09:46 才创建 run）**；而同期 `freshness.yml`（北京 09:30 那两条 cron）只迟到约 1 小时，说明**不是全局调度瘫痪，只压在这条 workflow 上**。识别特征：**run 名字正常、`created_at` 等于 `run_started_at`（不是排队等并发组）、每天仍是 2 个 run、日志也没有报错**——所以既不是 YAML 坏，也不是取数失败。后果：16:30 那轮实际在**次日早上**才执行，看板天然滞后 1 个交易日，`freshness.yml` 的周三 / 周六断言可能正好撞在「数据还没落地」的空档上。排障顺序必须是：**先看 run 名字 → 再量 `created_at` 与 cron 时刻的差 → 只有「名字是文件路径」才是 YAML 坏（第九章第 23 条），只有「`created_at` 准时但 job 迟迟不 start」才是并发组排队**。仓库侧缩短不了这个延迟：改 cron 时间 = 换个时间同样迟到；多加 cron = 队列更厚、全体更慢；下调 `check_freshness.py` 的期望口径 = 弱化死信开关（明令禁止）。唯一有效解法是**外部定时器**（cron-job.org / Cloudflare Worker Cron）在工作日 08:30Z、10:00Z 直接调 `workflow_dispatch`——dispatch 是即时执行的（2026-12-12 实测 8 秒内起 job）。详见 12.4-D 第 7 条。
 **可调旋钮表见第八章**，改之前先确认是否同时需要改 `maintenance.yml` 的 `--max-rows`。
 
 ### 12.4 九类常见任务的 SOP
@@ -583,10 +585,11 @@ python -c "import ast;ast.parse(open('breadth.py',encoding='utf-8').read())"   #
 4. 红在 `数据新鲜度检查（死信开关）`：这不是计算失败，而是「数据过期」的主动告警——按下面 E 处理。
 5. **run 名字变成 `.github/workflows/xxx.yml`，或工作日 16:30 / 18:00 之后压根查不到新 run**：这不是取数失败，是 workflow YAML 解析失败（多半是同一层级写了两个 `env:` / `jobs:`）。跑 `python check_workflows.py` 定位重复键，按第九章第 23 条合并修复；修完手动 dispatch 一次，确认 run 名字恢复成 `A-share Market Breadth`。
 6. **日志出现 `Segmentation fault` / `exit code 139`**：这是进程级崩溃（依赖 / C 扩展），不是取数护栏失败。别去调 `MIN_FETCH_RATIO`、别反复 `force=true`；按第九章第 24 条对比两次 run 的 `Successfully installed` 版本行，把 `requirements.txt` 锁回已验证的精确版本。v3.14 起 Compute 步骤会自动重试一次，若日志出现 `Compute attempt 2/2` 仍失败才需人工。
+7. **run 名字正常、也没有失败，但定时窗口后迟迟没有新 run，或新 run 迟到 10 小时以上**：先量 `created_at` 与 cron 时刻的差，这是 **GitHub 调度队列积压**（v3.19 观测：`breadth.yml` 从 +1h 恶化到 +17h，同期 `freshness.yml` 仅 +1h）。判据三条：① `created_at == run_started_at`（不是并发组排队）；② 每天 run 数与 cron 数一致（没丢触发）；③ 名字正常（不是 YAML 坏）。此时**不要**改 workflow、**不要**加 cron、**不要**下调 `check_freshness.py`——按 12.3 第 16 坑处理；需要当晚出数就手动 `workflow_dispatch` 一次（dispatch 即时执行，可绕过队列），这也是唯一能真正消除 1 日滞后的途径（外部定时器同理）。
 
 **E. 收到「数据过期」通知 / 页面出现红色横幅（新鲜度死信开关触发）**
 1. **先看 `freshness.yml` 最近一次 run 的日志**：脚本会打印 `now(BJ)` / `latest(data)` / `expected >=` / `gap`，直接告诉你数据停在哪天、差几个自然日，不用猜。
-2. **再看 `breadth.yml` 最近的 run**：是「红」（限流 / 上游异常，见 D.1）还是「根本没跑」（cron 未触发 / workflow 被 disable / 仓库长期无活动导致定时任务休眠）。
+2. **再看 `breadth.yml` 最近的 run**：是「红」（限流 / 上游异常，见 D.1）还是「根本没跑」（cron 未触发 / workflow 被 disable / 仓库长期无活动导致定时任务休眠）。**第三种是「跑了但迟到」**（v3.19）：cron 可能积压 10~17 小时，此时数据本身没错、只是还没落地；量 `created_at` 与 cron 时刻的差即可分辨，见 12.3 第 16 坑与 12.4-D 第 7 条。
 3. **手动恢复**：Actions → A-share Market Breadth → Run workflow，勾 `force=true` 强制全量重算；跑完确认 `docs/breadth.csv` 最后日期已前进，**并顺带确认 `docs/llms.txt` 首行「最新数据日」与之一致**（二者由同一次运行生成）。
 4. **确认恢复**：等 1~2 分钟让 Pages 重建，`freshness.yml` 再跑一次应变绿、页面红色横幅消失；`https://wj402041069-del.github.io/a-share-market-breadth/llms.txt` 应返回 200 且数据日已前进。
 5. **别做**：为了变绿去改 `breadth.csv` 日期、放宽 `check_freshness.py` 阈值或关掉 workflow——那只会把「可用性故障」变成「数据正确性故障」。
@@ -647,7 +650,7 @@ python -c "import ast;ast.parse(open('breadth.py',encoding='utf-8').read())"   #
 1. README 第三章「数据源、单位与剔除项」→ 认清主链路（AKShare 东财逐股后复权日线）
    与辅助链路（a-stock-api Worker 当日快照）。
 2. README 第九章「防 Bug 铁律」26 条 → 全部来自真实踩坑，禁止回退（尤其第 21 条「部分成功必须拒绝覆盖」、第 22 条「多源分层 / 整段同源 / 海外验证前置」、第 23 条「workflow 重复键会让定时静默停摆」、第 24 条「依赖精确锁 + 三类失败分开归因」、第 25 条「Worker 鉴权 4 个 workflow 一个都不能少」、第 26 条「Spread 分级与指数百分位口径只定义一处」）。
-3. README 第十二章 → 12.1 文件职责表、12.3 十五个坑、12.4 九类 SOP（尤其 E「数据过期排查」、F「akshare 升级/接口挂了」、G「llms.txt 缺失/过期/N/A」、H「多源开关启用/关闭」、I「调 Spread 分级 / 指数百分位阈值」）；改股票池前读 3.5，改图表前读第五章（尤其 5.4 默认显隐），改 AI 文本输出前读第九章第 20 条。
+3. README 第十二章 → 12.1 文件职责表、12.3 十六个坑、12.4 九类 SOP（尤其 E「数据过期排查」、F「akshare 升级/接口挂了」、G「llms.txt 缺失/过期/N/A」、H「多源开关启用/关闭」、I「调 Spread 分级 / 指数百分位阈值」）；改股票池前读 3.5，改图表前读第五章（尤其 5.4 默认显隐），改 AI 文本输出前读第九章第 20 条。
 4. 要动 Worker 时读 https://github.com/wj624/a-stock-api 的 README。
 
 【硬约束，违反即算错】
@@ -761,6 +764,7 @@ commit message 用中文，说明「改了什么 + 为什么」；涉及口径�
 | 2026-11-22 v3.16 | akshare 1.20.65 + 接口更名迁移 | **为什么升**：`1.20.35` 锁在 11-06，而上游 11-14 一天发了 21 个版本、1.20.41~1.20.46 累计改名 273 个接口（405 个旧名进「更名一览表」），旧 pin 已明显落后且拿不到数据源修复。**改了什么**：在隔离环境装 `akshare==1.20.65`（pandas 2.3.3 / numpy 2.5.4 不动），把受影响的 6 处调用全部迁移——`stock_zh_a_hist`→`stock_zh_a_hist_em`（逐股主源）、`index_zh_a_hist`→`index_zh_hist_em`（指数主源）、`stock_zh_a_spot`→`stock_zh_a_spot_sina`（代码清单 ③）、`stock_zh_index_daily`→`index_zh_daily_sina`（指数 ②）、`stock_zh_index_daily_tx`→`index_zh_daily_tx`（指数 ③，原接口已被删除）、`stock_zh_a_daily`→`stock_zh_a_hist_sina`（逐股备用，1.20.46 先改 `_sina`、1.20.64 再改 `_hist_sina` 并新增 `period` 参数）；`probe_sources.py` 同步 4 处，否则海外探测会误报 FAIL。**新接口实测列名**：`index_zh_daily_sina` / `index_zh_daily_tx` 仍返回 `date/close`；`stock_zh_a_hist_sina` 返回 `date/close` 且支持 `adjust="hfq"`；`stock_zh_a_hist_em` / `index_zh_hist_em` 仍返回 `日期/收盘`；`stock_zh_a_spot_sina` 首列仍是 `代码`。**验证**：小样本 300 只全链路通过（本机 IP 被东财限流，走新浪兜底 300/300、三条指数曲线自动切新浪），全量重算与 2026-09-21 / 2026-11-06 双锚点由 CI 复核。**影响面**：SPREAD_* / IDX_RANK_* / `spread_grade()` / `_pctl_point()` 一处未动，口径不变；`docs/` 三份产物由流水线重新生成，未手改。第九章第 7 条、3.0 / 3.2、12.1、12.4-A/B/F、12.5 提示词同步。 |
 | 2026-11-28 v3.17 | akshare 1.20.70 | **为什么升**：`1.20.65` 锁在 11-22，PyPI 已到 `1.20.70`（2026-11-25 发布、超 24h）。**改了什么**：只动 `requirements.txt` 的 akshare pin（`1.20.65` → `1.20.70`），pandas `2.3.3` / numpy `2.5.4` 原样保留，`breadth.py` 一行未改。**验证**：① 10 个接口（`stock_zh_a_spot_em` / `stock_info_a_code_name` / `stock_zh_a_spot_sina` / `stock_zh_a_spot_tx` / `stock_zh_a_hist_em` / `stock_zh_a_hist_sina` / `stock_zh_a_hist_tx` / `index_zh_hist_em` / `index_zh_daily_sina` / `index_zh_daily_tx`）全部存在，无新增改名；② 小样本 300 只 **300/300 = 100%**（全东财，未启用 fallback）；③ 全市场 5579 只、有效样本 5554 只，锚点 2026-09-21 MA200 **27.45%**（期望 27.45）、2026-11-06 **12.07%**（期望 12.06）；④ **同机同源 A/B 对照**：1.20.70 与 1.20.65 各跑一次全市场，1300 个共同交易日四档占比最大绝对差 **0.000**，证明两版完全等价。与线上旧 CSV 的 0.36pct 极值出现在 2024-10（当日 `n_ma200` 完全相同、仅 19 只个股判定翻转），源自线上基线为「东财 0 / 新浪 5526」混源、本次为全东财，属已记录的 0.2% 判定噪声，**不是版本回归**。**影响面**：`SPREAD_*` / `IDX_RANK_*` / `spread_grade()` / `_pctl_point()` 一处未动，口径不变；第九章第 7 条、12.1 文件表、12.4-F 步骤 2 同步。
 | 2026-12-05 v3.18 | 兜底轮检最新 main + 超时 180 + 重试不降并发 | **为什么改**：2026-12-01 / 12-04 两天出现「16:30 那轮拖到 18:00 之后才提交」，18:00 兜底轮因 `GITHUB_SHA` 冻结在入队时刻、检出的是提交前的旧 docs，`max(existing) != 辅助源日期` → 幂等跳过永不成立 → 必然白跑一次全量：12-04 白跑 136 分钟被 150 分钟超时 cancelled（run `47319428895`），12-01 白跑两次均 `[FATAL:partition_address_space.cc] !IsConfigurablePoolInitialized()` 崩溃并把 CI 弄红（run `46641560986`）。**改了什么**：① `Checkout` 加 `with: ref: main`，兜底轮按运行时 `refs/heads/main` 检出，能看到刚提交的数据、秒级幂等跳过；② 撤销 v3.15a 的「重试追加 `--workers 4`」——12-01 attempt2 降到 4 仍 segfault，且单次全量 51→136 分钟，等于把「重试自救」变成「重试超时」；③ `timeout-minutes` 150→180。**验证**：本地 `check_workflows.py` 四项 OK；`workflow_dispatch`（force=false）空跑 run `47466777902` 名字为 `A-share Market Breadth`、25 秒结束，日志 `已有结果覆盖 2026-12-04 且代码池新鲜，幂等跳过`、`数据未变化（非交易日 / 已幂等跳过），不提交`。**未动**：口径 / 五个阈值常量 / `env` / `HIST_FALLBACK`（仍 1）/ 三道取数护栏。 |
+| 2026-12-12 v3.19 | MiniRacer 主线程预热 + 文案引用常量 | **为什么改**：① 第③类进程崩溃已成高频——2026-11-24 / 11-25 / 12-01 / 12-07 / 12-11 共 5 次，每次都在 11 分钟内连崩 2 次、白烧两个窗口；根因是 `stock_zh_a_hist_sina()` 每次调用都新建 `py_mini_racer.MiniRacer()`，10 线程并发首次初始化 V8 命中 `[FATAL:partition_address_space.cc] !IsConfigurablePoolInitialized()`（v3.18 已定位，但当时只做了「降并发」，无效且拖慢一倍）。② `build_verdict()` 与 `guide_html` 还留着两处散文「最好 <10%」，与 `IDX_RANK_LOW=20` 的实际闸门不一致（连续 3 周巡检挂账、属第九章第 26 条口径一致性问题）。**改了什么**：① `breadth.py` 新增 `_warmup_fallback_engine(start, end)`，**只在 `use_fallback` 为真时**、在进线程池之前由主线程串行调一次新浪日线接口，把 V8 池初始化提前到单线程完成，线程池里的并发构造才走「已初始化」路径；失败一律不阻断（只影响崩溃概率，不影响任何口径）；日志新增 `[warmup] MiniRacer/V8 主线程预热：OK/FAIL`；② L1197 / L1337 两处散文改为引用 `IDX_RANK_LOW` + 「越低越好」，全文不再硬编码 10%。**未动**：`SPREAD_STRONG / SPREAD_BIG / IDX_RANK_LOW / IDX_RANK_OK / IDX_RANK_INVALID` 五个常量、`spread_grade()` / `_pctl_point()`、三道取数护栏、`HIST_FALLBACK`（仍 1）、`breadth.yml` 任何一行、`freshness.yml` 与 `check_freshness.py`。**验证**：① 本机（IP 被东财限流）`HIST_FALLBACK=1 --limit 300 --codes-file codes.txt --force --min-valid 100` → `[warmup] OK`、**300/300 = 100%（东财 3 / 新浪 297 / 腾讯 0）**、无崩溃、数据截止 2026-12-11——走的就是过去必崩的「297 只并发新浪」路径；② 关闭 fallback 跑 `--limit 3` 确认日志无 `[warmup]` 行，主源路径零开销；③ 生成的 `index.html` 出现「rank &lt; 20%（越低越好），可用上限 = rank &lt; 30%」，全产物 0 处「最好 &lt;10%」。**顺带记录**：`breadth.yml` 的 cron 自 2026-12-08 起稳定迟到 12~17 小时（GitHub 调度队列积压，同期 `freshness.yml` 仅迟到约 1 小时），已写入 12.3 第 16 坑与 12.4-D 第 7 条；仓库侧无法缩短，唯一解法是外部定时器调 `workflow_dispatch`。 |
 
 **交叉验证锚点**（两套完全不同数据源 / 复权方式）：
 
